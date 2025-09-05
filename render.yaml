@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: website-copier
+    env: docker
+    plan: starter
+    autoDeploy: true
+    disk:
+      name: copier-data
+      mountPath: /data
+      sizeGB: 10

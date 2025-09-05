@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+import argparse, os, re, sys, time
+from urllib.parse import urljoin, urlparse, urldefrag
+import requests
+from bs4 import BeautifulSoup
+
+DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+try:
+    from playwright.sync_api import sync_playwright
+    PLAYWRIGHT = True
+except Exception:
+    PLAYWRIGHT = False
+
+ASSET_TAG_ATTRS = {
+    "img": "src",
+    "script": "src",
+    "link": "href",
+    "source": "src",
+    "video": "src",
+    "audio": "src",
+    "iframe": "src",
+}
+HTML_LINK_ATTRS = {"a": "href", "link": "href"}
+CSS_URL_RE = re.compile(r'url\((?P<q>["\']?)(?P<url>.*?)(?P=q)\)', re.IGNORECASE)
+
+def norm_join(base, url):
+    if not url: return None
+    url = url.strip()
+    if url.startswith(("data:","blob:","mailto:","tel:","javascript:")): return None
+    abs_url = urljoin(base, url)
+    abs_url, _ = urldefrag(abs_url)
+    return abs_url
+
+def url_to_local(base_netloc, url, outdir):
+    p = urlparse(url)
+    host = p.netloc or base_netloc
+    path = p.path or "/"
+    if path.endswith("/"): path += "index.html"
+    if "." not in os.path.basename(path): path = path.rstrip("/") + "/index.html"
+    return os.path.join(outdir, host, path.lstrip("/"))
+
+def ensure_dir(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+def fetch(url, session, timeout=30):
+    return session.get(url, headers={"User-Agent": DEFAULT_UA}, timeout=timeout, allow_redirects=True)
+
+def rewrite_html_links(html, page_url, base_netloc, outdir):
+    soup = BeautifulSoup(html, "html.parser")
+    def rel_to(page_local, target_local):
+        return os.path.relpath(target_local, os.path.dirname(page_local)).replace(os.sep, "/")
+
+    page_local = url_to_local(base_netloc, page_url, outdir)
+
+    for tag_name, attr in ASSET_TAG_ATTRS.items():
+        for tag in soup.find_all(tag_name):
+            val = tag.get(attr)
+            absu = norm_join(page_url, val)
+            if not absu: continue
+            target_local = url_to_local(base_netloc, absu, outdir)
+            tag[attr] = rel_to(page_local, target_local)
+
+    for tag_name, attr in HTML_LINK_ATTRS.items():
+        for tag in soup.find_all(tag_name):
+            val = tag.get(attr)
+            absu = norm_join(page_url, val)
+            if not absu: continue
+            target_local = url_to_local(base_netloc, absu, outdir)
+            tag[attr] = rel_to(page_local, target_local)
+
+    return str(soup)
+
+def extract_urls_from_html(html, page_url):
+    soup = BeautifulSoup(html, "html.parser")
+    urls = set()
+    for a in soup.find_all("a"):
+        absu = norm_join(page_url, a.get("href"))
+        if absu: urls.add(absu)
+    for tag_name, attr in ASSET_TAG_ATTRS.items():
+        for t in soup.find_all(tag_name):
+            absu = norm_join(page_url, t.get(attr))
+            if absu: urls.add(absu)
+    return urls
+
+def extract_urls_from_css(css_text, css_url):
+    urls=set()
+    for m in CSS_URL_RE.finditer(css_text):
+        u=m.group("url").strip().strip('"').strip("'")
+        absu = norm_join(css_url, u)
+        if absu: urls.add(absu)
+    return urls
+
+def download_asset(asset_url, session, base_netloc, outdir):
+    try:
+        r = fetch(asset_url, session)
+        r.raise_for_status()
+    except Exception as e:
+        print("[asset] FAIL", asset_url, "->", e)
+        return None
+    ct = r.headers.get("Content-Type","")
+    data = r.content
+    local = url_to_local(base_netloc, asset_url, outdir)
+    ensure_dir(local)
+    if "text/css" in ct or local.endswith(".css"):
+        txt = data.decode("utf-8", errors="ignore")
+        nested = extract_urls_from_css(txt, asset_url)
+        for nu in nested:
+            nloc = url_to_local(base_netloc, nu, outdir)
+            rel = os.path.relpath(nloc, os.path.dirname(local)).replace(os.sep,"/")
+            txt = txt.replace(nu, rel)
+        with open(local, "w", encoding="utf-8") as f: f.write(txt)
+        return local, nested
+    else:
+        with open(local, "wb") as f: f.write(data)
+        return local, set()
+
+def same_origin(base, url):
+    a=urlparse(base); b=urlparse(url)
+    return a.scheme==b.scheme and a.netloc==b.netloc
+
+def crawl(url, outdir, max_pages=200, depth=2, render=False, delay=0.0):
+    base_netloc = urlparse(url).netloc
+    session = requests.Session()
+
+    to_visit=[(url,0)]
+    visited=set(); downloaded=set()
+
+    pw = None; browser=None; context=None
+    if render:
+        if not PLAYWRIGHT: raise RuntimeError("Playwright not installed")
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(user_agent=DEFAULT_UA, java_script_enabled=True)
+
+    try:
+        while to_visit and len(visited)<max_pages:
+            cur, d = to_visit.pop(0)
+            if cur in visited or d>depth: continue
+            print(f"[page] {cur} (depth={d})")
+            try:
+                if render:
+                    page = context.new_page()
+                    page.goto(cur, wait_until="networkidle", timeout=45000)
+                    html = page.content()
+                    page.close()
+                else:
+                    r = fetch(cur, session); r.raise_for_status()
+                    r.encoding = r.apparent_encoding or "utf-8"
+                    html = r.text
+            except Exception as e:
+                print("[page] FAIL", cur, "->", e)
+                continue
+
+            local_html = url_to_local(base_netloc, cur, outdir)
+            ensure_dir(local_html)
+            rewritten = rewrite_html_links(html, cur, base_netloc, outdir)
+            with open(local_html, "w", encoding="utf-8") as f: f.write(rewritten)
+            visited.add(cur)
+
+            urls = extract_urls_from_html(html, cur)
+
+            for link in list(urls):
+                if link in downloaded: continue
+                if same_origin(url, link):
+                    res = download_asset(link, session, base_netloc, outdir)
+                    if res:
+                        _, nested = res
+                        downloaded.add(link)
+                        for nu in nested:
+                            if nu not in downloaded and same_origin(url, nu):
+                                download_asset(nu, session, base_netloc, outdir)
+                                downloaded.add(nu)
+
+            for link in urls:
+                if not same_origin(url, link): continue
+                path = urlparse(link).path
+                ext = os.path.splitext(path)[1].lower()
+                if ext in ("", ".html",".htm",".php",".aspx",".jsp") and link not in visited:
+                    to_visit.append((link, d+1))
+
+            if delay: time.sleep(delay)
+    finally:
+        if context: context.close()
+        if browser: browser.close()
+        if pw: pw.stop()
+
+    print("Saved to", os.path.abspath(outdir))
+    return outdir
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("url")
+    p.add_argument("-o","--outdir", default="downloaded_site")
+    p.add_argument("--depth", type=int, default=2)
+    p.add_argument("--max-pages", type=int, default=200)
+    p.add_argument("--render", action="store_true")
+    p.add_argument("--delay", type=float, default=0)
+    args = p.parse_args()
+    os.makedirs(args.outdir, exist_ok=True)
+    crawl(args.url, args.outdir, args.max_pages, args.depth, args.render, args.delay)
+
